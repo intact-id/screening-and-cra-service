@@ -1,19 +1,148 @@
-# sactions-service — Screening & Customer Risk Assessment
+# Screening & Customer Risk Assessment (CRA) Service
 
-Backend service for **Intact ID** that handles two KYC/AML jobs:
+A multi-tenant Spring Boot service that answers the two questions every regulated
+financial company must ask about each customer:
 
-1. **Screening** — checks a person or business against sanctions, debarment and
-   PEP (politically exposed person) lists via the [OpenSanctions](https://www.opensanctions.org/) API.
-2. **Customer Risk Assessment (CRA)** — scores a customer as `LOW`, `MEDIUM` or
-   `HIGH` risk using a **configurable, versioned risk model** that each tenant
-   defines as data. Screening results feed straight into the score.
+1. **Is this person or business on a sanctions, debarment or PEP list?** This is *screening*.
+2. **Given everything we know about them, how risky are they?** This is the *Customer Risk Assessment (CRA)*.
 
-The service is multi-tenant: every tenant owns its own risk models and assessments.
+It screens customers against global watchlists through [OpenSanctions](https://www.opensanctions.org/),
+then scores them `LOW`, `MEDIUM` or `HIGH` using a risk model that each client
+defines as **configuration data, not code**. Every score stores a line-by-line
+breakdown, so it can be explained to an auditor months later.
+
+Built as the compliance backend for **Intact ID**, an identity verification and KYC platform.
+
+---
+
+## Overview
+
+### The problem
+
+Banks, fintechs, payment companies and lenders are legally required to follow
+**KYC** (Know Your Customer) and **AML** (Anti-Money Laundering) rules. Regulators
+expect a *risk-based approach*: you don't treat every customer the same, you work
+out how risky each one is and apply more checks to the risky ones.
+
+Here are the terms you need:
+
+| Term | Meaning |
+|---|---|
+| **Sanctions list** | People and companies that governments (UN, US OFAC, EU, UK, etc.) have banned from doing business with. Serving one can mean heavy fines. |
+| **Debarment list** | Entities barred from public contracts, e.g. by the World Bank, for fraud or corruption. |
+| **PEP** | *Politically Exposed Person*: a senior official, or their family and close associates. Not illegal, but a higher bribery and corruption risk, so it needs enhanced checks. |
+| **Adverse media** | Negative news linking someone to crime, fraud or corruption. |
+| **Screening** | Matching a customer's name (and date of birth or jurisdiction) against those lists. Names are messy (transliteration, spelling variants, aliases), so matching is fuzzy and scored. |
+| **CRA** | Customer Risk Assessment: combining *many* factors (where the customer lives, what product they use, their age, screening results…) into one risk level that decides how much scrutiny they get. |
+
+In many systems, CRA logic is hardcoded as `if` statements. Compliance teams
+can't change it without a deploy, two clients can't have different risk
+appetites, and nobody can explain *why* a customer was rated HIGH last year.
+This service is built to fix those three problems.
+
+### What the service does
+
+```mermaid
+flowchart LR
+    A[Client app] -->|POST /v1/assessments| B[Load tenant's ACTIVE risk model]
+    B --> C[Screen customer<br/>OpenSanctions / yente / motiva]
+    C --> D[Add sanctions, PEP and<br/>adverse-media results to the customer's data]
+    D --> E[Score each attribute]
+    E --> F[Roll up into categories]
+    F --> G[Combine into overall score]
+    G --> H[Apply override rules]
+    H --> I[(Save assessment<br/>+ full breakdown)]
+```
+
+**1. Screening.** A person (name, father's name, date of birth) or a business (name, jurisdiction) is
+checked against sanctions, sanctions-linked, debarment and PEP lists. The result
+is a verdict:
+
+- `NO_HIT`: nothing above the 0.8 match threshold.
+- `POTENTIAL_MATCH`: similar names were found; a human analyst should review them.
+- `CONFIRMED_MATCH`: an exact (1.0) match.
+
+Three matching engines are supported and can be chosen per request: the hosted
+OpenSanctions API, self-hosted **yente** (so customer data never leaves your
+network), or self-hosted **motiva** (a fast, low-memory Rust matcher).
+
+**2. Risk model.** Each tenant (client) defines how *they* want to score risk.
+A model is a JSON document made of:
+
+- **Categories** such as *Geography*, *Customer profile* or *Screening*. Each has a weight and its own LOW/MEDIUM/HIGH bands.
+- **Attributes** inside each category, such as `country_of_residence`, `age`, `product_tier` or `pep`.
+- **Rules** that turn an attribute's value into points from 0 to 100. Examples: "country in {KE, UG, TZ} → 20", "age between 25 and 60 → 10", "anything else → 60".
+- **Thresholds** that turn a score into a level, e.g. 0–39.99 LOW, 40–69.99 MEDIUM, 70–100 HIGH.
+- **Override rules**, hard policies such as "a confirmed sanctions match is always HIGH". They can only *raise* a level, never lower it.
+
+Models are **versioned**: `DRAFT → ACTIVE → RETIRED`. A live model is never
+edited. To change it, you create and activate a new version. The service refuses to
+activate any model that lacks a sanctions override.
+
+**3. Assessment.** An assessment is one run of the model against one customer
+at one point in time. It is saved permanently and never edited. Every scored attribute is
+stored as a *contribution line*: the value, the rule that matched, the points and the weight.
+That gives an audit trail of exactly how the level was reached.
+
+### Worked example
+
+A bank's model for individuals, combined by weighted sum:
+
+| Category (weight) | Attribute | Customer's value | Rule matched | Points |
+|---|---|---|---|---|
+| Geography (0.4) | `country_of_residence` | `KE` | in {KE, UG, TZ} | 20 |
+| Customer profile (0.3) | `age` | `34` | range 25–60 | 10 |
+| | `product_tier` | `PREMIUM` | equals PREMIUM | 60 |
+| Screening (0.3) | `sanctions` | `NO_HIT` | equals NO_HIT | 0 |
+| | `pep` | `true` | equals true | 80 |
+
+1. **Category scores.** Geography = **20** (LOW). Customer profile = average(10, 60) = **35** (LOW).
+   Screening = max(0, 80) = **80** (HIGH).
+2. **Overall score.** 0.4 × 20 + 0.3 × 35 + 0.3 × 80 = 8 + 10.5 + 24 = **42.5**, which is **MEDIUM**.
+3. **Override.** The bank's policy says `pep = true → HIGH`, so the final level is
+   **HIGH**, and the assessment records that an override was applied.
+
+The customer is flagged for enhanced due diligence. Anyone can later open
+`GET /v1/assessments/{id}?include=breakdown` and see each of these numbers.
+
+### Key engineering decisions
+
+- **Configuration as data.** Weights, rules, thresholds and overrides are Postgres
+  rows created through an API, never Java constants. Compliance changes need no deploy.
+- **Immutable, versioned records.** Risk models and assessments are append-only,
+  so historical scores remain reproducible and auditable.
+- **Framework-free scoring engine.** `risk.engine` is pure Java records and static
+  functions with no Spring or JPA, which makes it unit-testable and reusable (e.g. for simulating a
+  new model version against past customers).
+- **Pluggable screening engines.** A routing client sends each request to the hosted
+  API or to self-hosted yente or motiva through OpenFeign.
+- **A small rule language.** Override conditions are JSON with `all`/`any`
+  composition and `eq`, `in`, `gt`, `gte`, `exists`… operators, parsed into a condition tree.
+- **Validation before activation.** Threshold bands must be contiguous and cover
+  0–100, scores must be in range, keys unique, and a sanctions override must be present.
+- **Multi-tenant.** Every model and assessment belongs to a tenant, and only one model
+  is active per tenant and customer type.
+- **Schema by migration only.** 16 Flyway migrations; Hibernate runs in
+  `validate` mode, so the schema can never drift silently.
+
+### Status and roadmap
+
+Working today: screening (3 engines), risk model create/validate/activate,
+assessments with full breakdowns, assessment history and current level per customer.
+
+Planned next:
+- **Ongoing monitoring.** Periodic reassessment on a schedule based on risk level (HIGH every 6 months, MEDIUM 12, LOW 24–36), plus event-driven reassessment when a new screening hit appears.
+- Authentication and authorization.
+- Unit tests for the scoring engine.
+- A dedicated adverse-media source.
+
+The service is still early. See [Known gaps](#known-gaps) before deploying it.
 
 ---
 
 ## Contents
 
+- [Overview](#overview)
 - [Tech stack](#tech-stack)
 - [Getting started](#getting-started)
 - [Configuration](#configuration)
